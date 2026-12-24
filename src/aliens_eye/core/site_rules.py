@@ -2,13 +2,16 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import secrets
 import string
 from dataclasses import replace
 from urllib.parse import unquote, urljoin
 
+from .compare import PageView, judge, read_control, shows_a_page
 from .control import GONE_CODES, control_username, http_unavailable, page_shape, same_page
 from .explain import build_explanation, detector_evidence
+from .profile import confirm_links, read_json_profile
 from .sites import SiteDefinition, SiteRequest, landing
 
 
@@ -23,10 +26,28 @@ def landed_at(response) -> str:
     return landing(target)
 
 
+_QUOTE_RE = re.compile(r"""&(?:quot|apos|#0*3[49]|#x0*2[27]);|'""", re.IGNORECASE)
+
+
+def _markers_in(markers, content: str) -> list[str]:
+    """The markers found in a page, whichever quotes the page is written with.
+
+    One site sends the same page as ``content='...'`` and as ``content="..."``
+    from one request to the next. A marker that knows only one of them would let
+    every second made-up name through.
+    """
+    found = [marker for marker in markers if marker in content]
+    quoted = [marker for marker in markers if marker not in found and ('"' in marker or _QUOTE_RE.search(marker))]
+    if quoted:
+        page = _QUOTE_RE.sub('"', content)
+        found += [marker for marker in quoted if _QUOTE_RE.sub('"', marker) in page]
+    return found
+
+
 def rule_evidence(site: SiteDefinition, response) -> dict:
     verdict, reason, strength = None, "no_rule_evidence", "none"
-    presence = [s for s in site.presence if s in response.content]
-    absence = [s for s in site.absence if s in response.content]
+    presence = _markers_in(site.presence, response.content)
+    absence = _markers_in(site.absence, response.content)
     if response.error or http_unavailable(response.status):
         reason = "http_unavailable"
     elif response.status in (404, 410):
@@ -109,27 +130,26 @@ def json_names_another_user(content: str, username: str) -> bool:
 
 
 def json_profile(content: str, username: str, url: str) -> dict | None:
+    """The user ``username`` as a JSON answer describes them, or None if it names nobody so called."""
     wanted = _handle(username)
-    for item in _json_records(content):
-        identifiers = (item.get(k) for k in (*HANDLE_KEYS, *LOOSE_HANDLE_KEYS))
-        if not any(isinstance(v, str) and _handle(v) == wanted for v in identifiers):
-            continue
 
-        def text(*keys, record=item):
-            return next((record[k].strip() for k in keys if isinstance(record.get(k), str) and record[k].strip()), "")
+    def named(record: dict, keys) -> bool:
+        return any(isinstance(record.get(key), str) and _handle(record[key]) == wanted for key in keys)
 
-        name = text("display_name", "displayName", "name")
-        bio = text("bio", "description", "note")
-        avatar = text("avatar_url", "avatar", "profile_image_url_https", "profile_image_url")
-        return {
-            "name": name[:200], "bio": bio[:500], "avatar": urljoin(url, avatar) if avatar else "",
-            "name_from_profile": bool(name),
-            "field_sources": {
-                key: "site_api" if value else "missing"
-                for key, value in (("name", name), ("bio", bio), ("avatar", avatar))
-            },
-        }
-    return None
+    records = list(_json_records(content))
+    # An object found by its handle is the user. One found by a name may be
+    # anything so called (a badge, a group), so only the first of those counts.
+    matches = (
+        [record for record in records if named(record, HANDLE_KEYS)]
+        or [record for record in records if named(record, LOOSE_HANDLE_KEYS)][:1]
+    )
+    if not matches:
+        return None
+    profile = read_json_profile(matches, url)
+    return {
+        **profile, "name_from_profile": bool(profile["name"]),
+        "field_sources": {key: "site_api" if profile[key] else "missing" for key in ("name", "bio", "avatar")},
+    }
 
 
 def negative_username(site: SiteDefinition, username: str, rng=None) -> str | None:
@@ -280,6 +300,8 @@ async def scan_defined_site(scanner, site: SiteDefinition, username, session, ra
     # A Found that rests on thin evidence is only kept when the site itself
     # says the control username does not exist; a merely different page is not enough.
     strict_control = False
+    # The confidence of a Maybe that only core.compare can lift to Found.
+    undecided = None
     status, confidence = "Skipped", 0
     if not site.accepts(username):
         reason = "invalid_site_username"
@@ -332,6 +354,13 @@ async def scan_defined_site(scanner, site: SiteDefinition, username, session, ra
                     else:
                         status, confidence = "Found", max(confidence, 75)
             blocked = _looks_like_bot_wall(signals)
+            # Where no rule decided, the comparison model may: on sites without
+            # one, and on those whose markers no longer match anything.
+            compares = (
+                evidence["verdict"] is None and evidence["reason"] == "no_rule_evidence" and not is_json
+                and scanner.config.control_check and scanner.detector.compare_model is not None
+                and shows_a_page(response.status, blocked)
+            )
             checks["bot_wall"]["outcome"] = "detected" if blocked else "clear"
             if blocked:
                 status, confidence, reason = "Maybe", 50, "bot_wall"
@@ -349,6 +378,10 @@ async def scan_defined_site(scanner, site: SiteDefinition, username, session, ra
                     # markup), but the page itself reads as a profile.
                     confidence, strict_control = min(confidence, 65), True
                     analysis["method"] = f"{analysis['method']}-stale-rule"
+                elif status == "Maybe" and compares and _still_names(response, username):
+                    # Less convincing on its own, so the page also has to differ
+                    # from the refusal the way an account's page does.
+                    undecided, strict_control, status = 50, True, "Found"
                 else:
                     status, confidence, reason = "Maybe", 50, evidence["reason"]
             elif status == "Not Found" and http_unavailable(response.status):
@@ -363,6 +396,9 @@ async def scan_defined_site(scanner, site: SiteDefinition, username, session, ra
                 status, confidence, strict_control = "Found", 65, True
                 analysis["method"] = f"{analysis['method']}-status"
 
+            if status == "Maybe" and reason is None and compares:
+                undecided, status = confidence, "Found"
+
             if status == "Found" and scanner.config.control_check:
                 key = site.fingerprint
                 cached = key in scanner._defined_controls
@@ -371,7 +407,9 @@ async def scan_defined_site(scanner, site: SiteDefinition, username, session, ra
                     recorded = getattr(scanner.fetch, "control_for", None)
                     if recorded is not None:
                         # A corpus knows a renamed site by the name it had then.
-                        candidate = next(filter(None, map(recorded, (site.name, *site.aliases))), None)
+                        # An entry merged from two has a recording of each address.
+                        known = list(filter(None, map(recorded, (site.name, *site.aliases))))
+                        candidate = next((c for c in known if site.accepts(c[0]) and site.request(c[0]).url == c[1]), known[0] if known else None)
                         name = candidate[0] if candidate and site.accepts(candidate[0]) else None
                     control = None
                     if name:
@@ -382,7 +420,7 @@ async def scan_defined_site(scanner, site: SiteDefinition, username, session, ra
                         )
                     scanner._defined_controls[key] = (name, control)
                 name, control = scanner._defined_controls[key]
-                outcome = "unavailable"
+                outcome, comparison = "unavailable", None
                 if control is not None:
                     control_evidence = rule_evidence(site, control)
 
@@ -414,7 +452,29 @@ async def scan_defined_site(scanner, site: SiteDefinition, username, session, ra
                         # all, the two pages are told apart by what they show.
                         outcome = compared()
                 checks["control"].update(outcome=outcome, cached=cached, source="http")
-                if outcome != "different":
+                profile = signals.get("profile") or {}
+                control_page = None
+                if outcome == "different" and (compares or not is_json and (profile.get("links") or profile.get("details"))):
+                    control_page = read_control(scanner.extractor, scanner.detector, control, name, site.name)
+                    if not is_json:
+                        confirm_links(profile, control_page.profile)
+                if control_page is not None and compares:
+                    comparison = judge(
+                        scanner.detector.compare_model,
+                        PageView(features, page_shape(response.content, response.final_url, username)), control_page,
+                    )
+                    if comparison.probability is not None:
+                        checks["control"]["probability"] = round(comparison.probability, 4)
+                if undecided is not None:
+                    if comparison is not None and comparison.confirms:
+                        confidence, reason = 65, "account_by_comparison"
+                        analysis["method"] = f"{analysis['method']}-comparison"
+                    else:
+                        status, confidence = "Maybe", undecided
+                        reason = "same_as_control" if outcome == "same" else evidence["reason"] if site.check_type else None
+                elif site.check_type is None and comparison is not None and comparison.doubts:
+                    status, confidence, reason = "Maybe", min(confidence, 55), "unlike_an_account"
+                elif outcome != "different":
                     status, confidence = "Maybe", min(confidence, 55)
                     reason = "same_as_control" if outcome == "same" else "control_unavailable"
 

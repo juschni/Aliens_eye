@@ -28,6 +28,9 @@ from concurrent.futures import ProcessPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 
+# The code beside this script, not whichever copy happens to be installed.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+
 LABELS = {1: "known", 0: "made_up"}
 
 
@@ -67,6 +70,8 @@ async def _judge(corpus: str, catalog_name: str, shard: int, shards: int) -> tup
                 site = current.get(record.site, record.site)
                 if record.label is None or site not in names:
                     continue
+                if catalog.definitions[site].request(record.username).url != record.url:
+                    continue        # recorded at an address since merged into another or changed
                 label = int(record.label)
                 try:
                     result = await scanners[label]._scan_site(site, catalog[site], record.username, session, limiter)

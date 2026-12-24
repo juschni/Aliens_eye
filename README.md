@@ -9,7 +9,7 @@
 <h1 align="center">AI-OSINT Username Scanner</h1>
 
 <h3 align="center">Advanced AI-Powered Social Media Username Finder</h3>
-<h4 align="center">Scan 7,700+ platforms with ML-blended detection</h4>
+<h4 align="center">Scan 7,600+ platforms with ML-blended detection</h4>
 
 <p align="center">
 <a href="https://pypi.org/project/aliens-eye/"><img alt="PyPI" src="https://img.shields.io/pypi/v/aliens-eye?style=for-the-badge&color=blue"></a>
@@ -50,11 +50,12 @@ Power your web scraping and data collection with **[Swiftproxy](https://www.swif
 
 ## Highlights
 
-- **7,700+ platforms** scanned asynchronously by default (`--catalog standard` for the quicker 780+ original list)
+- **7,600+ platforms** scanned asynchronously by default (`--catalog standard` for the quicker 780+ original list)
 - **ML + heuristic detection** — a trained model blended with 30 structural signals (HTTP status, DOM shape, keywords, fingerprints) instead of naive status-code checks
 - **Profile extraction** — display name, bio, and avatar pulled from each hit (OpenGraph / JSON-LD / per-site CSS)
 - **Cross-site correlation** — cluster profiles that look like the same person by avatar hash, bio, shared links, and name (`--correlate`)
-- **Recursive expansion** — follow linked usernames out of bios and re-scan them (`--recurse-depth N`)
+- **Profile details** — join date, last seen, location, website, followers and the owner's own links, read from the pages a scan already fetches
+- **Follow linked accounts** — search the other accounts an owner lists as theirs (`--recurse-depth N`); names only mentioned in a bio are suggested, not searched
 - **Domain check** — is `<username>.{com,io,net,…}` registered and live? (`--domains`)
 - **Watch mode** — re-scan on an interval and alert on changes, optionally to a webhook (`--watch 6h --notify <url>`)
 - **Resumable scans** — checkpoint progress and continue after an interruption (`--resume file.jsonl`)
@@ -168,8 +169,9 @@ aliens_eye -r results/username_advanced_20260611_120000.json
 # Correlate hits into "likely same person" clusters + check domains
 aliens_eye username --correlate --domains
 
-# Follow linked usernames out of found bios and re-scan them
-aliens_eye username --recurse-depth 1
+# Also search the accounts that found profiles list as their own (website field,
+# verified rel="me" links, structured data); at most 5 new usernames by default
+aliens_eye username --recurse-depth 1 --recurse-limit 5
 
 # Export a graph of the results (import into Gephi / Maltego / Mermaid)
 aliens_eye username --correlate --format gexf,mermaid,maltego
@@ -222,11 +224,12 @@ Two judges then vote:
 
 The blended probability maps to **Found / Maybe / Not Found** with a confidence percentage. The loaded model supplies both the blend weight and the thresholds — the shipped model uses `0.9 * ml + 0.1 * heuristic`, Found above `0.620`, Not Found below `0.360`. If a model file is missing or invalid, the scanner silently falls back to heuristics with the defaults in `core/detector.py` (`0.4` ML weight, `0.6` / `0.35` thresholds). See [WORKING.md](WORKING.md) for the full table.
 
-A **Found** then has to survive three checks, because a page is scored on how profile-like it looks and error pages, challenge pages and empty JavaScript shells can look the part:
+A **Found** then has to survive these checks, because a page is scored on how profile-like it looks and error pages, challenge pages and empty JavaScript shells can look the part:
 
 - an HTTP `404`/`410` is reported as Not Found, and any other error code as Maybe at most;
 - a bot-check or error page is capped at Maybe;
 - the site is asked for a random control username, and if it answers with the same page, the result is capped at Maybe (`--no-control-check` skips this; it costs one extra request per Found);
+- where no site-specific rule decides, a second ML model compares the page with the control's and scores whether it differs the way an existing account's page does. It can turn a Found into Maybe, or a Maybe into Found, so on those sites a Maybe costs the extra request too;
 - a site that answers the control username with `404` and the searched one with success has told them apart, even where the text is the same;
 - on some 350 sites the catalog records where unknown names are sent (a sign-in page, a member list), and landing there is Not Found. A GitLab server that has since closed to visitors sends everybody there, so its public `/explore` page is checked first.
 
