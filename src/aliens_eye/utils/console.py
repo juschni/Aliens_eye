@@ -19,13 +19,18 @@ from rich.progress import (
 from rich.table import Table
 from rich.text import Text
 
+from aliens_eye.core.explain import SHOWN_ORDER, count_shown, shown_status
 from aliens_eye.core.profile import details_brief
 
 _console: Console | None = None
 
+UNDECIDED = "Can't tell"
+
 STATUS_STYLES = {
     "Found": "bold green",
     "Maybe": "yellow",
+    UNDECIDED: "dim yellow",
+    "Blocked": "dim yellow",
     "Not Found": "red",
     "Error": "dim red",
     "Timeout": "dim red",
@@ -95,15 +100,16 @@ class ScanView:
     def render_results(self, results: list[dict[str, Any]], show_maybe: bool = False) -> None:
         """The Found rows as a table, and how many sites gave no clear answer.
 
-        A full scan leaves a thousand or more sites on Maybe, nearly all of them
-        sites that block or answer everyone alike; listed, they bury the hits.
+        A full scan leaves a thousand or more sites on Maybe, most of them sites
+        that refused to answer or answer everybody alike; listed, they bury the hits.
         """
-        maybe = sum(1 for r in results if r["status"] == "Maybe")
+        counts = count_shown(results)
+        maybe, alike, blocked = counts["Maybe"], counts[UNDECIDED], counts["Blocked"]
         shown = {"Found", "Maybe"} if show_maybe else {"Found"}
         interesting = [r for r in results if r["status"] in shown]
         interesting.sort(
             key=lambda r: (
-                0 if r["status"] == "Found" else 1,
+                SHOWN_ORDER.get(shown_status(r), 9),
                 -r.get("confidence", 0),
             )
         )
@@ -111,21 +117,24 @@ class ScanView:
             self.console.print(build_results_table(interesting))
         else:
             self.console.print("[dim]No profiles found.[/dim]")
-        if maybe and not show_maybe:
+        if (maybe or alike or blocked) and not show_maybe:
+            unclear = [f"[yellow]{maybe:,} more site(s) worth checking by hand (Maybe).[/yellow]"] if maybe else []
+            unclear += [f"[dim]{alike:,} answer any name this way (Can't tell).[/dim]"] if alike else []
+            refused = [f"[dim]{blocked:,} refused to answer (Blocked).[/dim]"] if blocked else []
             self.console.print(
-                f"[yellow]{maybe:,} more site(s) gave no clear answer (Maybe).[/yellow] "
-                "[dim]They are in the saved report; --show-maybe lists them here.[/dim]"
+                " ".join(unclear + refused)
+                + " [dim]They are in the saved report; --show-maybe lists them here.[/dim]"
             )
 
     def render_summary(self, results: list[dict[str, Any]], elapsed: float) -> None:
-        found = sum(1 for r in results if r["status"] == "Found")
-        maybe = sum(1 for r in results if r["status"] == "Maybe")
-        not_found = sum(1 for r in results if r["status"] == "Not Found")
-        errors = len(results) - found - maybe - not_found
+        counts = count_shown(results)
+        errors = len(results) - sum(counts[status] for status in SHOWN_ORDER)
         body = (
-            f"[bold green]Found: {found}[/bold green]   "
-            f"[yellow]Maybe: {maybe}[/yellow]   "
-            f"[red]Not Found: {not_found}[/red]   "
+            f"[bold green]Found: {counts['Found']}[/bold green]   "
+            f"[yellow]Maybe: {counts['Maybe']}[/yellow]   "
+            f"[dim]Can't tell: {counts[UNDECIDED]}[/dim]   "
+            f"[dim]Blocked: {counts['Blocked']}[/dim]   "
+            f"[red]Not Found: {counts['Not Found']}[/red]   "
             f"[dim]Errors: {errors}[/dim]\n"
             f"[blue]Scanned {len(results)} sites in {elapsed:.1f}s[/blue]"
         )
@@ -161,14 +170,14 @@ def build_results_table(results: list[dict[str, Any]], title: str | None = None)
     table.add_column("URL", overflow="fold")
     table.add_column("Time", justify="right")
     for r in results:
-        code = r.get("code", 0)
+        code, shown = r.get("code", 0), shown_status(r) or "Unknown"
         profile = ((r.get("ai_analysis") or {}).get("signals") or {}).get("profile") or {}
         name, details = Text(str(profile.get("name", ""))[:24]), details_brief(profile)
         if details:
             name.append(f"\n{details}", style="dim")
         table.add_row(
             str(r.get("site", ""))[:30],
-            status_text(r.get("status", "Unknown"), r.get("confidence", 0)),
+            status_text(shown, 0 if shown in {"Blocked", UNDECIDED} else r.get("confidence", 0)),
             Text(str(code), style="green" if code == 200 else "red"),
             name,
             r.get("url", ""),

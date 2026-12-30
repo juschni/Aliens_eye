@@ -9,6 +9,7 @@ _REASONS = {
     "same_as_control": "The response resembles the site's response to a random control username.",
     "unlike_an_account": "The page differs from a made-up user's page, but not in the way an existing account's does.",
     "account_by_comparison": "The page differs from a made-up user's page the way an existing account's does.",
+    "only_this_user": "The page title names this user; a made-up user's names nobody.",
     "control_unavailable": "The control response was unavailable; it did not verify this result.",
     "control_disabled": "The control comparison was disabled.",
     "fetch_error": "The page could not be fetched; account existence is unknown.",
@@ -26,6 +27,41 @@ _REASONS = {
     "site_error": "The response matched a site-specific error marker.",
     "no_rule_evidence": "The expected site-specific evidence was not observed.",
 }
+
+# Reasons that mean the site declined to answer, rather than answered unclearly.
+_REFUSALS = {"bot_wall", "http_unavailable", "sign_in_required", "site_error"}
+
+
+def shown_status(result: dict[str, Any]) -> str:
+    """The status as people read it, with the Maybes that say nothing told apart.
+
+    "Blocked" is a site that refused to show the page. "Can't tell" is a site
+    that answers a made-up username the same way. Neither says anything about
+    the account; what is left as Maybe is worth opening by hand.
+    """
+    status = str(result.get("status", ""))
+    if status != "Maybe":
+        return status
+    final = ((result.get("ai_analysis") or {}).get("explanation") or {}).get("final") or {}
+    if final.get("override_reason") in _REFUSALS:
+        return "Blocked"
+    if final.get("undecided") or final.get("override_reason") == "same_as_control":
+        return "Can't tell"
+    return "Maybe"
+
+
+#: The order results are listed in, best first.
+SHOWN_ORDER = {"Found": 0, "Maybe": 1, "Can't tell": 2, "Blocked": 3, "Not Found": 4}
+
+
+def count_shown(results) -> dict[str, int]:
+    """How many results there are of each shown status; 0 for one that has none."""
+    counts = dict.fromkeys(SHOWN_ORDER, 0)
+    for result in results:
+        status = shown_status(result)
+        counts[status] = counts.get(status, 0) + 1
+    return counts
+
 
 _SIGNALS = {
     "http_200": "HTTP 200 response",
